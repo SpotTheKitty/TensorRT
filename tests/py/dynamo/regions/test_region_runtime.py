@@ -12,7 +12,10 @@ from torch.utils._triton import has_triton
 
 import torch_tensorrt
 from torch_tensorrt import region
-from torch_tensorrt.dynamo.region_compilation import normalize_region_scopes
+from torch_tensorrt.dynamo.region_compilation import (
+    get_region_records,
+    normalize_region_scopes,
+)
 from torch_tensorrt.dynamo.region_compilation._types import (
     RegionRecord,
     attach_region_records,
@@ -364,7 +367,10 @@ def test_region_cudagraph_preserves_output_pytree_and_previous_results(nested):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_region_cudagraph_preserves_input_strides_and_storage_offset():
+@pytest.mark.parametrize("serialized", [False, True], ids=["compiled", "loaded"])
+def test_region_cudagraph_preserves_input_strides_and_storage_offset(
+    tmp_path, serialized
+):
     class StorageOrder(torch.nn.Module):
         def forward(self, x):
             with region.execute_in_torch():
@@ -374,6 +380,18 @@ def test_region_cudagraph_preserves_input_strides_and_storage_offset():
     x = storage.as_strided((4, 4), (1, 4))
     model = StorageOrder().eval()
     compiled = compile_regions(model, [x])
+    if serialized:
+        path = tmp_path / "region.pt2"
+        torch_tensorrt.save(
+            compiled,
+            str(path),
+            output_format="exported_program",
+            retrace=False,
+            use_legacy_exporter=True,
+        )
+        compiled = torch_tensorrt.load(str(path)).module()
+        assert not get_region_records(compiled)
+        torch.testing.assert_close(compiled(x), model(x))
     with torch.no_grad(), torch_tensorrt.runtime.enable_cudagraphs(compiled) as wrapped:
         torch.testing.assert_close(wrapped(x), model(x))
         graph, buffer = wrapped.cudagraph, wrapped._input_buffers[0]

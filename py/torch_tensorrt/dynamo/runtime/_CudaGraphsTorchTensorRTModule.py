@@ -74,10 +74,18 @@ class CudaGraphsTorchTensorRTModule(torch.nn.Module):  # type: ignore[misc]
         self._engine_stream: Optional[torch.cuda.Stream] = None
         self._owned_pool_stream: Optional[torch.cuda.Stream] = None
         from torch_tensorrt.dynamo.region_compilation import get_region_records
+        from torch_tensorrt.dynamo.region_compilation._types import RECORDS_META_KEY
 
+        # Saved regions are inlined, but still need layout-preserving input
+        # copies and context-aware warmup when the artifact is captured.
+        saved_regions = (
+            getattr(compiled_module, "meta", {})
+            .get("custom", {})
+            .get(RECORDS_META_KEY, ())
+        )
         self._has_torch_regions = any(
             record.route == "torch" for record in get_region_records(compiled_module)
-        )
+        ) or any(record.get("route") == "torch" for record in saved_regions)
         self._capture_context: Optional[Tuple[Any, ...]] = None
         # Bind to the device of the wrapped module's first CUDA parameter so
         # multi-GPU deployments cache the right default stream.
