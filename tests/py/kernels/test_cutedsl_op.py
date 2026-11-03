@@ -317,7 +317,12 @@ def test_dynamic_multi_output_engine_and_standalone_serialization(
             (12, 0),
         }:
             pytest.skip("This forced PTX 8.7 case requires a GPU supported by PTX 8.7")
-        ceiling = min(ptx_ceiling, _cutedsl._driver_ptx_version())
+        driver_ceiling = _cutedsl._driver_ptx_version()
+        # A driver newer than the lookup table has no known ceiling, but can
+        # still exercise compilation for the explicitly requested older ISA.
+        ceiling = (
+            ptx_ceiling if driver_ceiling is None else min(ptx_ceiling, driver_ceiling)
+        )
         monkeypatch.setattr(_cutedsl, "_driver_ptx_version", lambda: ceiling)
         load_ptx = _common.load_ptx
 
