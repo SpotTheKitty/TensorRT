@@ -17,6 +17,7 @@ from torch_tensorrt.dynamo.region_compilation import (
     normalize_region_scopes,
 )
 from torch_tensorrt.dynamo.region_compilation._types import (
+    RECORDS_META_KEY,
     RegionRecord,
     attach_region_records,
 )
@@ -121,11 +122,18 @@ def test_public_compile_rejects_mutation_before_buffer_lifting(
 
 
 @pytest.mark.parametrize(
-    "parent_work,route",
-    [(False, None), (True, None), (False, "torch"), (False, "plugin")],
+    "parent_work,route,serialized",
+    [
+        (False, None, False),
+        (True, None, False),
+        (False, "torch", False),
+        (False, "plugin", False),
+        (True, "torch", True),
+        (True, "plugin", True),
+    ],
 )
-def test_global_partitioner_parent_work_selects_whole_graph_mode(
-    monkeypatch, parent_work, route
+def test_global_partitioner_whole_graph_mode_requires_torch_region(
+    monkeypatch, parent_work, route, serialized
 ):
     graph = torch.fx.Graph()
     x = graph.placeholder("x")
@@ -137,14 +145,16 @@ def test_global_partitioner_parent_work_selects_whole_graph_mode(
     root = torch.nn.Module()
     root.add_module("_run_on_acc_0", torch.nn.Identity())
     compiled = torch.fx.GraphModule(root, graph)
-    if route is not None:
+    if serialized:
+        compiled.meta["custom"] = {RECORDS_META_KEY: [{"route": route}]}
+    elif route is not None:
         attach_region_records(
             compiled,
             [RegionRecord("region0", "region0", "_run_on_acc_0", route=route)],
         )
     monkeypatch.setattr(_cudagraphs, "CudaGraphsTorchTensorRTModule", CaptureStub)
     previous_mode = _cudagraphs._PY_RT_CUDAGRAPHS
-    expected_whole_graph = parent_work or route == "torch"
+    expected_whole_graph = route == "torch"
     with torch_tensorrt.runtime.enable_cudagraphs(compiled) as selected:
         if expected_whole_graph:
             assert isinstance(selected, CaptureStub)
@@ -180,6 +190,7 @@ def test_failed_cudagraph_entry_restores_mode_and_runtime_override(monkeypatch):
     monkeypatch.setattr(_runtime_config, "runtime_config", runtime_config)
     monkeypatch.setattr(_cudagraphs, "CudaGraphsTorchTensorRTModule", failed_wrapper)
     compiled = torch.fx.symbolic_trace(torch.nn.ReLU())
+    compiled.meta["custom"] = {RECORDS_META_KEY: [{"route": "torch"}]}
     previous_mode = _cudagraphs._PY_RT_CUDAGRAPHS
     # Test the strategy override without requiring an engine or CUDA.
     context = _cudagraphs._CudagraphsContextManager(
@@ -201,6 +212,7 @@ def test_failed_cudagraph_entry_restores_mode_and_runtime_override(monkeypatch):
 def test_cudagraph_context_restores_mode_active_when_entered(monkeypatch):
     monkeypatch.setattr(_cudagraphs, "CudaGraphsTorchTensorRTModule", CaptureStub)
     compiled = torch.fx.symbolic_trace(torch.nn.ReLU())
+    compiled.meta["custom"] = {RECORDS_META_KEY: [{"route": "torch"}]}
     previous_mode = _cudagraphs._PY_RT_CUDAGRAPHS
     pending = torch_tensorrt.runtime.enable_cudagraphs(compiled)
     with torch_tensorrt.runtime.enable_cudagraphs(compiled):
@@ -213,6 +225,7 @@ def test_cudagraph_context_restores_mode_active_when_entered(monkeypatch):
 def test_cudagraph_context_rejects_nested_self_entry_and_allows_reuse(monkeypatch):
     monkeypatch.setattr(_cudagraphs, "CudaGraphsTorchTensorRTModule", CaptureStub)
     compiled = torch.fx.symbolic_trace(torch.nn.ReLU())
+    compiled.meta["custom"] = {RECORDS_META_KEY: [{"route": "torch"}]}
     previous_mode = _cudagraphs._PY_RT_CUDAGRAPHS
     context = torch_tensorrt.runtime.enable_cudagraphs(compiled)
     with context as outer:
@@ -364,6 +377,32 @@ def test_region_cudagraph_preserves_output_pytree_and_previous_results(nested):
         assert wrapped.cudagraph is captured
         # Later replay must not overwrite tensors already returned to callers.
         torch.testing.assert_close(first, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_unannotated_global_fallback_cudagraph_preserves_input_layout():
+    class StorageOrder(torch.nn.Module):
+        def forward(self, x):
+            return x.as_strided((2, 2), (1, 2)).clone()
+
+    storage = torch.arange(32, device="cuda", dtype=torch.float32)
+    x = storage.as_strided((4, 4), (1, 4))
+    model = StorageOrder().eval()
+    compiled = torch_tensorrt.compile(
+        model,
+        ir="dynamo",
+        inputs=[x],
+        min_block_size=1,
+        use_fast_partitioner=False,
+        offload_module_to_cpu=False,
+        torch_executed_ops={torch.ops.aten.as_strided.default},
+    )
+    assert not get_region_records(compiled)
+    torch.testing.assert_close(compiled(x), model(x))
+    with torch.no_grad(), torch_tensorrt.runtime.enable_cudagraphs(compiled) as wrapped:
+        torch.testing.assert_close(wrapped(x), model(x))
+        storage.add_(100)
+        torch.testing.assert_close(wrapped(x), model(x))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")

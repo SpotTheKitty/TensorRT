@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import logging
-import operator
 import sys
 from typing import Any, Optional, Union
 
@@ -163,17 +162,16 @@ def get_cuda_graph_module(
         elif "_run_on_gpu" in name:
             num_torch_module += 1
 
-    # Global partitioning and explicit regions need not create _run_on_gpu children.
+    # Explicit and saved Torch regions need not have _run_on_gpu children.
+    # Keep ordinary global fallback graphs on their existing runtime path.
     if isinstance(compiled_module, torch.fx.GraphModule):
         from torch_tensorrt.dynamo.region_compilation import get_region_records
+        from torch_tensorrt.dynamo.region_compilation._types import RECORDS_META_KEY
 
+        saved_regions = compiled_module.meta.get("custom", {}).get(RECORDS_META_KEY, ())
         if any(
             record.route == "torch" for record in get_region_records(compiled_module)
-        ) or any(
-            node.op in ("call_function", "call_method")
-            and node.target is not operator.getitem
-            for node in compiled_module.graph.nodes
-        ):
+        ) or any(record.get("route") == "torch" for record in saved_regions):
             num_torch_module += 1
 
     if num_torch_module > 0:
