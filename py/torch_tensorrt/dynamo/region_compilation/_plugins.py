@@ -187,8 +187,18 @@ def _triton_signature(
                 f"Plugin region {region_id!r} has more tensor boundaries than the "
                 "Triton kernel has runtime parameters"
             )
+        # Encode boundary dtypes without depending on the analyzer's private tables.
+        # analyze_signature below remains authoritative for the supported QDP ABI.
         dtype_names = {
-            dtype: name for name, dtype in _triton._TRITON_TO_TORCH_DTYPE.items()
+            torch.float16: "fp16",
+            torch.bfloat16: "bf16",
+            torch.float32: "fp32",
+            torch.bool: "i1",
+            torch.int8: "i8",
+            torch.int32: "i32",
+            torch.int64: "i64",
+            torch.uint8: "u8",
+            torch.float8_e4m3fn: "fp8e4nv",
         }
         try:
             input_types = [f"*{dtype_names[item.dtype]}" for item in input_specs]

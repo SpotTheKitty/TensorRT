@@ -4,6 +4,7 @@
 """Exercise automatic region registration through the public compile API."""
 
 from dataclasses import replace
+from functools import partial
 from threading import Lock
 from types import SimpleNamespace
 
@@ -81,6 +82,48 @@ def _fused(kernel=lambda: _unary_kernel, **overrides):
     options = dict(constexprs={"BLOCK": BLOCK}, grid=_grid, extra_args_fn=_extras)
     options.update(overrides)
     return region.fused_kernel(kernel=kernel, **options)
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype, input_type, output_type",
+    [
+        (torch.float16, torch.float32, "*fp16", "*fp32"),
+        (torch.bfloat16, torch.int64, "*bf16", "*i64"),
+        (torch.bool, torch.float8_e4m3fn, "*i1", "*fp8e4nv"),
+    ],
+)
+def test_triton_auto_signature_uses_analyzer_contract(
+    monkeypatch, input_dtype, output_dtype, input_type, output_type
+):
+    from torch_tensorrt.dynamo.region_compilation._plugins import (
+        _TensorBoundary,
+        _triton_signature,
+    )
+    from torch_tensorrt.kernels import _triton
+
+    # The analyzer may be re-exported from shared helpers without its private tables.
+    monkeypatch.setattr(
+        kernels, "_triton", SimpleNamespace(analyze_signature=_triton.analyze_signature)
+    )
+    registration = partial(
+        kernels.triton_op, kernel=_unary_kernel, constexprs={"BLOCK": BLOCK}
+    )
+    inputs = [_TensorBoundary((BLOCK,), input_dtype, torch.device("cuda"))]
+    outputs = [_TensorBoundary((BLOCK,), output_dtype, torch.device("cuda"))]
+    assert _triton_signature(registration, inputs, outputs, "activation") == {
+        "x": input_type,
+        "n": "i32",
+        "y": output_type,
+    }
+    with pytest.raises(
+        RegionError, match="dtype unsupported by Triton QDP: torch.float64"
+    ):
+        _triton_signature(
+            registration,
+            [replace(inputs[0], dtype=torch.float64)],
+            outputs,
+            "activation",
+        )
 
 
 class Unary(torch.nn.Module):
