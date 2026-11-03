@@ -22,9 +22,18 @@ from torch_tensorrt.region import RegionCaptureError, RegionError
 
 from ._utils import compile_regions as _compile
 
-triton = pytest.importorskip("triton")
-tl = pytest.importorskip("triton.language")
-trtp = pytest.importorskip("tensorrt.plugin")
+# Use test-level skips: collection skips omit the JUnit ``type`` attribute and
+# cannot be consumed by the CI results reporter on Windows and TensorRT RTX.
+try:
+    import tensorrt.plugin as trtp
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
+pytestmark = pytest.mark.skipif(
+    triton is None, reason="Triton and TensorRT QDP plugin support are required"
+)
 
 requires_cuda_qdp = pytest.mark.skipif(
     not torch.cuda.is_available() or not torch_tensorrt.ENABLED_FEATURES.qdp_plugin,
@@ -33,41 +42,40 @@ requires_cuda_qdp = pytest.mark.skipif(
 BLOCK = 128
 
 
-@triton.jit
-def _unary_kernel(x, n, y, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    values = tl.load(x + offsets, offsets < n, other=0.0) + 0.25
-    tl.store(y + offsets, tl.where(values < 0, 0.0, values), offsets < n)
+if triton is not None:
 
+    @triton.jit
+    def _unary_kernel(x, n, y, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        values = tl.load(x + offsets, offsets < n, other=0.0) + 0.25
+        tl.store(y + offsets, tl.where(values < 0, 0.0, values), offsets < n)
 
-@triton.jit
-def _row_kernel(x, cols, y, row_sum, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
-    offsets = tl.arange(0, BLOCK)
-    values = tl.load(x + row * cols + offsets, offsets < cols, other=0.0)
-    shifted = values + 0.25
-    tl.store(
-        y + row * cols + offsets,
-        tl.where(shifted < 0, 0.0, shifted),
-        offsets < cols,
-    )
-    tl.store(row_sum + row, tl.sum(values, 0))
+    @triton.jit
+    def _row_kernel(x, cols, y, row_sum, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        offsets = tl.arange(0, BLOCK)
+        values = tl.load(x + row * cols + offsets, offsets < cols, other=0.0)
+        shifted = values + 0.25
+        tl.store(
+            y + row * cols + offsets,
+            tl.where(shifted < 0, 0.0, shifted),
+            offsets < cols,
+        )
+        tl.store(row_sum + row, tl.sum(values, 0))
 
+    @triton.jit
+    def _bias_kernel(x, bias, n, y, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        values = tl.load(x + offsets, offsets < n, other=0.0)
+        values += tl.load(bias + offsets, offsets < n, other=0.0)
+        tl.store(y + offsets, tl.where(values < 0, 0.0, values), offsets < n)
 
-@triton.jit
-def _bias_kernel(x, bias, n, y, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    values = tl.load(x + offsets, offsets < n, other=0.0)
-    values += tl.load(bias + offsets, offsets < n, other=0.0)
-    tl.store(y + offsets, tl.where(values < 0, 0.0, values), offsets < n)
-
-
-@triton.jit
-def _subtract_kernel(first, second, n, result, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    lhs = tl.load(first + offsets, offsets < n, other=0.0)
-    rhs = tl.load(second + offsets, offsets < n, other=0.0)
-    tl.store(result + offsets, lhs - rhs, offsets < n)
+    @triton.jit
+    def _subtract_kernel(first, second, n, result, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        lhs = tl.load(first + offsets, offsets < n, other=0.0)
+        rhs = tl.load(second + offsets, offsets < n, other=0.0)
+        tl.store(result + offsets, lhs - rhs, offsets < n)
 
 
 def _grid(inputs, outputs):

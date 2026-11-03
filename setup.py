@@ -343,6 +343,10 @@ def build_libtorchtrt_cxx11_abi(
         print("CI based build")
         if IS_AARCH64:
             cmd.append("--platforms=//toolchains:aarch64_linux")
+            # Cold ExecuTorch recursive submodule fetches can exceed Bazel's
+            # 600-second repository timeout on SBSA runners. This scales only
+            # repository-rule timeouts, preserving build and test timeouts.
+            cmd.append("--experimental_scale_timeouts=3")
         else:
             cmd.append("--platforms=//toolchains:ci_rhel_x86_64_linux")
 
