@@ -14,6 +14,8 @@ from torch._export.utils import (
 )
 from torch._ops import OpOverload
 from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+from torch_tensorrt._features import ENABLED_FEATURES
 from torch_tensorrt.dynamo._defaults import default_device
 from torch_tensorrt.dynamo.conversion.converter_utils import get_positive_dim
 from torch_tensorrt.dynamo.utils import to_torch_device
@@ -354,7 +356,9 @@ def _use_integer_scatter_add(
         # out of decomposition on the compile paths.
         return False
     comparisons = index.numel() * extent
-    return statically_known_true(comparisons <= _MAX_INTEGER_SCATTER_ADD_COMPARISONS)
+    return bool(
+        statically_known_true(comparisons <= _MAX_INTEGER_SCATTER_ADD_COMPARISONS)
+    )
 
 
 def _scatter_add_integer_decomposition(
@@ -559,10 +563,12 @@ def scaled_dot_product_attention_decomposition(
     use_fp32_acc: bool = False,
 ) -> torch.Tensor:
     output_dtype = query.dtype
-    promote_intermediates = use_fp32_acc and query.dtype == torch.float16
+    promote_intermediates = (use_fp32_acc and query.dtype == torch.float16) or (
+        ENABLED_FEATURES.tensorrt_rtx and query.dtype == torch.bfloat16
+    )
     if promote_intermediates:
         # FP32 accumulation must span the complete attention calculation. Casting
-        # each matmul output back to FP16 separately rounds QK scores and attention
+        # each matmul output back to low precision separately rounds QK scores and attention
         # probabilities before the following operation
         query = query.float()
         key = key.float()
@@ -615,7 +621,14 @@ def scaled_dot_product_attention_decomposition(
         # We only add attn_bias when we have to, otherwise this will have a negative impact on the performance even it's 0.
         attn_weight = attn_weight + attn_bias
 
+    # SDPA returns zero for completely masked rows, unlike ordinary softmax.
+    # Test the logits rather than the softmax result so genuine NaNs propagate.
+    fully_masked = (
+        torch.sum(attn_weight != float("-inf"), dim=-1, keepdim=True, dtype=torch.int32)
+        == 0
+    )
     attn_weight = torch.softmax(attn_weight, dim=-1)
+    attn_weight = torch.where(fully_masked, 0.0, attn_weight)
     output = torch.matmul(attn_weight, value)
     return output.to(output_dtype) if promote_intermediates else output
 

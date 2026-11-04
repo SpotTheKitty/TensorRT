@@ -3,6 +3,8 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
 from torch.fx.experimental.proxy_tensor import make_fx
+
+from torch_tensorrt._features import ENABLED_FEATURES
 from torch_tensorrt.dynamo._settings import CompilationSettings
 from torch_tensorrt.dynamo.conversion.aten_ops_converters import (
     _PASS_THROUGH_OPS,
@@ -13,7 +15,9 @@ from torch_tensorrt.dynamo.conversion.aten_ops_converters import (
 from torch_tensorrt.dynamo.lowering._decompositions import (
     get_decompositions,
     scaled_dot_product_attention_decomposition,
+    scaled_dot_product_cudnn_attention_decomposition,
     scaled_dot_product_efficient_attention_decomposition,
+    scaled_dot_product_flash_attention_decomposition,
 )
 from torch_tensorrt.dynamo.lowering.passes.pass_utils import (
     clean_up_graph_after_modifications,
@@ -40,6 +44,11 @@ _EFFICIENT = torch.ops.aten._scaled_dot_product_efficient_attention.default
 _FP32_ATTENTION = {
     torch.ops.aten.scaled_dot_product_attention.default: scaled_dot_product_attention_decomposition,
     _EFFICIENT: scaled_dot_product_efficient_attention_decomposition,
+}
+_RTX_BF16_ATTENTION = {
+    **_FP32_ATTENTION,
+    torch.ops.aten._scaled_dot_product_flash_attention.default: scaled_dot_product_flash_attention_decomposition,
+    torch.ops.aten._scaled_dot_product_cudnn_attention.default: scaled_dot_product_cudnn_attention_decomposition,
 }
 # TensorRT folds a cast through these, but not through expand.
 _VIEWS = _PASS_THROUGH_OPS - {
@@ -213,6 +222,7 @@ def decompose_unsupported_attention(
         if node.op != "call_function" or (
             node.target not in _ATTENTION_FALLBACKS
             and node.target not in _FP32_ATTENTION
+            and node.target not in _RTX_BF16_ATTENTION
         ):
             continue
 
@@ -220,6 +230,14 @@ def decompose_unsupported_attention(
         # it is less exact than PyTorch (NaN for a fully masked row, FP16 overflow). Preserve
         # the fused op so partitioning falls back to PyTorch for the whole attention.
         if not attention_capability_validator(node, settings):
+            continue
+
+        if (
+            ENABLED_FEATURES.tensorrt_rtx
+            and _dtype(node.args[0]) == torch.bfloat16
+            and node.target in _RTX_BF16_ATTENTION
+        ):
+            declined.append((node, _RTX_BF16_ATTENTION[node.target]))
             continue
 
         if node.target in _ATTENTION_FALLBACKS:

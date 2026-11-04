@@ -6,10 +6,15 @@ from unittest import mock
 import torch
 import torch.nn as nn
 from torch.testing._internal.common_utils import TestCase, run_tests
+
 from torch_tensorrt._features import ENABLED_FEATURES
 from torch_tensorrt.dynamo._settings import CompilationSettings
 from torch_tensorrt.dynamo.conversion.aten_ops_converters import (
+    attention_capability_validator,
     scaled_dot_product_attention_validator,
+)
+from torch_tensorrt.dynamo.lowering._decompositions import (
+    scaled_dot_product_attention_decomposition,
 )
 from torch_tensorrt.dynamo.lowering.passes.decompose_unsupported_attention import (
     decompose_unsupported_attention,
@@ -19,6 +24,42 @@ from ..testing_utilities import lower_graph_testing
 
 
 class TestDecomposeUnsupportedAttention(TestCase):
+    def test_rtx_keeps_attention_with_bf16_value_upcast_in_pytorch(self):
+        class Attention(nn.Module):
+            def forward(self, q, k, v):
+                value = torch.ops.aten._to_copy.default(v, dtype=torch.float32)
+                return torch.nn.functional.scaled_dot_product_attention(q, k, value)
+
+        for rtx in (False, True):
+            for value_dtype in (torch.float32, torch.float16, torch.bfloat16):
+                with (
+                    self.subTest(rtx=rtx, value_dtype=value_dtype),
+                    mock.patch(
+                        "torch_tensorrt.dynamo.conversion.aten_ops_converters.ENABLED_FEATURES",
+                        ENABLED_FEATURES._replace(tensorrt_rtx=rtx),
+                    ),
+                ):
+                    inputs = (
+                        torch.randn(1, 2, 4, 8),
+                        torch.randn(1, 2, 4, 8),
+                        torch.randn(1, 2, 4, 8, dtype=value_dtype),
+                    )
+                    gm = torch.export.export(Attention(), inputs).module()
+                    node = next(
+                        n for n in gm.graph.nodes if "attention" in str(n.target)
+                    )
+                    settings = CompilationSettings()
+                    settings.target_compute_capabilities = [(8, 6)]
+                    rejected = rtx and value_dtype == torch.bfloat16
+                    self.assertEqual(
+                        attention_capability_validator(node, settings), not rejected
+                    )
+                    if rejected:
+                        original_graph = str(gm.graph)
+                        decompose_unsupported_attention(gm, settings)
+                        self.assertEqual(str(gm.graph), original_graph)
+                        torch.testing.assert_close(gm(*inputs), Attention()(*inputs))
+
     def test_turing_fp32_attention_left_intact_for_pytorch_fallback(self):
         class SDPA(nn.Module):
             def forward(self, q, k, v):
@@ -57,6 +98,159 @@ class TestDecomposeUnsupportedAttention(TestCase):
                 self.assertEqual(str(gm.graph), original_graph)
                 self.assertFalse(scaled_dot_product_attention_validator(sdpa, settings))
                 self.assertEqual(gm(*inputs), SDPA()(*inputs))
+
+    def test_rtx_bf16_attention_decomposes_with_fp32_intermediates(self):
+        class Attention(nn.Module):
+            def forward(self, q, k, v):
+                return torch.nn.functional.scaled_dot_product_attention(q, k, v)
+
+        inputs = tuple(torch.randn(1, 2, 4, 80, dtype=torch.bfloat16) for _ in range(3))
+        model = Attention()
+        gm = torch.export.export(model, inputs).module()
+        with (
+            mock.patch(
+                "torch_tensorrt.dynamo.conversion.aten_ops_converters.ENABLED_FEATURES",
+                ENABLED_FEATURES._replace(tensorrt_rtx=True),
+            ),
+            mock.patch(
+                "torch_tensorrt.dynamo.lowering._decompositions.ENABLED_FEATURES",
+                ENABLED_FEATURES._replace(tensorrt_rtx=True),
+            ),
+        ):
+            gm = decompose_unsupported_attention(gm, CompilationSettings())
+        self.assertFalse(any("attention" in str(n.target) for n in gm.graph.nodes))
+        matmuls = [n for n in gm.graph.nodes if n.target == torch.ops.aten.bmm.default]
+        self.assertEqual(len(matmuls), 2)
+        for node in matmuls:
+            self.assertEqual(node.meta["val"].dtype, torch.float32)
+        actual = gm(*inputs)
+        self.assertEqual(actual.dtype, torch.bfloat16)
+        torch.testing.assert_close(actual, model(*inputs), rtol=1e-2, atol=1e-2)
+
+    def test_attention_decomposition_preserves_fully_masked_rows_and_nans(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            for additive in (False, True):
+                with self.subTest(dtype=dtype, additive=additive):
+                    inputs = tuple(
+                        torch.randn(1, 2, 4, 8, dtype=dtype) for _ in range(3)
+                    )
+                    mask = torch.ones(4, 4, dtype=torch.bool)
+                    mask[0] = False
+                    if additive:
+                        mask = torch.where(mask, 0.0, float("-inf")).to(dtype)
+                        mask[1, 0] = float("nan")
+                    with mock.patch(
+                        "torch_tensorrt.dynamo.lowering._decompositions.ENABLED_FEATURES",
+                        ENABLED_FEATURES._replace(tensorrt_rtx=True),
+                    ):
+                        actual = scaled_dot_product_attention_decomposition(
+                            *inputs, mask
+                        )
+                    expected = torch.nn.functional.scaled_dot_product_attention(
+                        *inputs, mask
+                    )
+                    torch.testing.assert_close(
+                        actual, expected, rtol=1e-2, atol=1e-2, equal_nan=True
+                    )
+                    self.assertEqual(torch.count_nonzero(actual[..., 0, :]), 0)
+                    if additive:
+                        self.assertTrue(torch.isnan(actual[..., 1, :]).all())
+
+    @unittest.skipIf(
+        not ENABLED_FEATURES.tensorrt_rtx or not torch.cuda.is_available(),
+        "checks the TensorRT-RTX BF16 attention workaround",
+    )
+    def test_rtx_bf16_attention_variants_run_in_tensorrt(self):
+        import torch_tensorrt
+
+        class Attention(nn.Module):
+            def __init__(self, variant):
+                super().__init__()
+                self.variant = variant
+
+            def forward(self, q, k, v):
+                if self.variant == "sdpa":
+                    return torch.nn.functional.scaled_dot_product_attention(q, k, v)
+                if self.variant == "flash":
+                    return torch.ops.aten._scaled_dot_product_flash_attention.default(
+                        q, k, v
+                    )[0]
+                if self.variant == "efficient":
+                    return (
+                        torch.ops.aten._scaled_dot_product_efficient_attention.default(
+                            q, k, v, None, False
+                        )[0]
+                    )
+                return torch.ops.aten._scaled_dot_product_cudnn_attention.default(
+                    q, k, v, None, False
+                )[0]
+
+        shape = (2, 8, 64, 80)
+        inputs = tuple(
+            (4 if i < 2 else 1)
+            * torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+            for i in range(3)
+        )
+        for variant in ("sdpa", "flash", "efficient", "cudnn"):
+            with self.subTest(variant=variant):
+                model = Attention(variant)
+                compiled = torch_tensorrt.dynamo.compile(
+                    torch.export.export(model, inputs),
+                    arg_inputs=list(inputs),
+                    min_block_size=1,
+                    require_full_compilation=True,
+                    cache_built_engines=False,
+                    reuse_cached_engines=False,
+                )
+                torch.testing.assert_close(
+                    compiled(*inputs), model(*inputs), rtol=1e-2, atol=1e-2
+                )
+
+    @unittest.skipIf(
+        not ENABLED_FEATURES.tensorrt_rtx or not torch.cuda.is_available(),
+        "checks TensorRT-RTX attention fallback boundaries",
+    )
+    def test_rtx_bf16_attention_preserves_unsupported_semantics(self):
+        class Attention(nn.Module):
+            def __init__(self, variant):
+                super().__init__()
+                self.variant = variant
+                self.register_buffer(
+                    "bias", torch.randn(1, 2, 4, 8, device="cuda", dtype=torch.bfloat16)
+                )
+
+            def forward(self, q, k, v):
+                if self.variant == "dropout":
+                    return torch.nn.functional.scaled_dot_product_attention(
+                        q, k, v, dropout_p=0.1
+                    )
+                if self.variant == "bias_causal":
+                    return (
+                        torch.ops.aten._scaled_dot_product_efficient_attention.default(
+                            q, k, v, self.bias, False, is_causal=True
+                        )[0]
+                    )
+                if self.variant == "auxiliary":
+                    return torch.ops.aten._scaled_dot_product_flash_attention.default(
+                        q, k, v
+                    )[1]
+                return torch.ops.aten._scaled_dot_product_flash_attention.default(
+                    q, k, v, is_causal=True
+                )[0]
+
+        inputs = tuple(
+            torch.randn(1, 2, length, 32, dtype=torch.bfloat16, device="cuda")
+            for length in (4, 8, 8)
+        )
+        for variant in ("dropout", "bias_causal", "auxiliary", "flash_causal"):
+            with self.subTest(variant=variant):
+                gm = torch.export.export(Attention(variant), inputs).module()
+                node = next(n for n in gm.graph.nodes if "attention" in str(n.target))
+                settings = CompilationSettings()
+                self.assertFalse(attention_capability_validator(node, settings))
+                original_graph = str(gm.graph)
+                decompose_unsupported_attention(gm, settings)
+                self.assertEqual(str(gm.graph), original_graph)
 
     def test_mla_kv_head_dim_mismatch_is_decomposed(self):
         # MLA: K head dim = nope + rope, V head dim = v only.
@@ -303,10 +497,13 @@ class TestDecomposeUnsupportedAttention(TestCase):
                     for name, shape in zip("qkv", shapes)
                 )
                 gm = torch.export.export(model, inputs).module()
+                rtx_rejected = (
+                    ENABLED_FEATURES.tensorrt_rtx and "v" in cast and not fp16_kv
+                )
                 gm = decompose_unsupported_attention(gm, settings)
                 attention = [n for n in gm.graph.nodes if "attention" in str(n.target)]
-                self.assertEqual(not attention, decomposed)
-                if options.get("op") == "efficient" and not decomposed:
+                self.assertEqual(not attention, decomposed and not rtx_rejected)
+                if options.get("op") == "efficient" and attention:
                     continue  # the efficient op has no CPU kernel
                 q, k, v = (t.float() for t in inputs)
                 if view == "transpose":
@@ -356,6 +553,17 @@ class TestDecomposeUnsupportedAttention(TestCase):
         torch.testing.assert_close(
             trt_model(*inputs), model(*inputs), rtol=1e-4, atol=1e-4
         )
+        if ENABLED_FEATURES.tensorrt_rtx:
+            self.assertTrue(
+                any(
+                    node.target
+                    == torch.ops.aten._scaled_dot_product_efficient_attention.default
+                    for child in trt_model.modules()
+                    if isinstance(child, torch.fx.GraphModule)
+                    for node in child.graph.nodes
+                ),
+                "RTX must retain the FP32 attention in PyTorch instead of rounding its probabilities",
+            )
 
     def test_attentions_sharing_a_bf16_query_are_decomposed(self):
         # Wan2.1's image-to-video cross-attention reads one query against text and image keys.
@@ -408,7 +616,12 @@ class TestDecomposeUnsupportedAttention(TestCase):
             gm, CompilationSettings(min_block_size=1, decompose_attention=False)
         )
         sdpa = torch.ops.aten.scaled_dot_product_attention.default
-        self.assertEqual(sum(n.target == sdpa for n in gm.graph.nodes), 2)
+        # RTX must decompose the BF16 query for scale accuracy, independently
+        # of whether the two attentions share their query's original storage.
+        self.assertEqual(
+            sum(n.target == sdpa for n in gm.graph.nodes),
+            1 if ENABLED_FEATURES.tensorrt_rtx else 2,
+        )
 
     @unittest.skipIf(
         importlib.util.find_spec("modelopt") is None or platform.system() != "Linux",
@@ -494,6 +707,7 @@ class TestDecomposeUnsupportedAttention(TestCase):
     def test_attention_whose_output_is_quantized_to_fp8_builds(self):
         # TensorRT 11.4 failed to build this before the attention was decomposed.
         import modelopt.torch.quantization  # noqa: F401  # registers tensorrt.quantize_op
+
         import torch_tensorrt
 
         class AttentionThenFP8(nn.Module):

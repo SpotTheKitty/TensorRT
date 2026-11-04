@@ -24,6 +24,7 @@ import torch
 from tensorrt import ITensor as TRTTensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import Argument, Node, Target
+
 from torch_tensorrt import ENABLED_FEATURES, _enums
 from torch_tensorrt._utils import (
     is_tensorrt_rtx_version_supported,
@@ -3905,7 +3906,8 @@ def convolution_capability_validator(
         if turing_rejects_forward_convolution(node, spatial_rank, settings):
             return False
     elif (
-        spatial_rank == 3
+        val is not None
+        and spatial_rank == 3
         and val.dtype == torch.float32
         and trt_rtx_targets_turing(settings)
     ):
@@ -5290,13 +5292,73 @@ def attention_capability_validator(
 ) -> bool:
     """Reject fused attention TensorRT cannot serve, so it runs in PyTorch.
 
-    One case is a constant key, see ``_has_constant_key``. The other is TensorRT-RTX
+    Cases include a constant key, see ``_has_constant_key``, RTX rounding an upcast
+    BF16 value, and TensorRT-RTX
     when Turing (SM 7.5) is a target. A fused attention op carries the same FP32 GEMMs
     ``gemm_capability_validator`` rejects, but inside the converter, so the graph holds
     one node and no ``mm``/``bmm`` for that guard to see. On Turing TRT-RTX this results
     in failure. Only the q/k/v dtypes matter, so FP16 attention keeps running on TensorRT.
     """
     if _has_constant_key(node):
+        return False
+
+    if ENABLED_FEATURES.tensorrt_rtx and _is_bf16(node.args[0]):
+        sdpa = node.target == torch.ops.aten.scaled_dot_product_attention.default
+        flash = (
+            node.target == torch.ops.aten._scaled_dot_product_flash_attention.default
+        )
+        dropout_index = 4 if sdpa else (3 if flash else 5)
+        if node.kwargs.get(
+            "dropout_p", args_bounds_check(node.args, dropout_index, 0.0)
+        ):
+            return False
+        is_causal = node.kwargs.get(
+            "is_causal",
+            args_bounds_check(node.args, 5 if sdpa else (4 if flash else 6), False),
+        )
+        mask = (
+            None
+            if flash
+            else node.kwargs.get(
+                "attn_mask" if sdpa else "attn_bias",
+                args_bounds_check(node.args, 3, None),
+            )
+        )
+        if is_causal and mask is not None:
+            # The generic decomposition does not combine a bias with causality.
+            return False
+        if not sdpa:
+            # The decompositions below provide only the attention output.
+            if any(
+                user.target != operator.getitem or user.args[1] != 0
+                for user in node.users
+                if user.users
+            ):
+                return False
+            if flash and is_causal:
+                # Flash uses bottom-right causal alignment for unequal lengths;
+                # the generic SDPA decomposition uses top-left alignment.
+                query_val = node.args[0].meta.get("val")
+                key_val = node.args[1].meta.get("val")
+                if key_val is None or not statically_known_true(
+                    query_val.shape[-2] == key_val.shape[-2]
+                ):
+                    return False
+
+    value = node.args[2]
+    if (
+        ENABLED_FEATURES.tensorrt_rtx
+        and getattr(getattr(value, "meta", {}).get("val"), "dtype", None)
+        == torch.float32
+        and _is_bf16(_pass_through_source(value))
+    ):
+        # RTX 1.7 folds the BF16 value's upcast into the final attention matmul,
+        # rounding its FP32 probability operand even with TF32 disabled. The
+        # primitive decomposition has the same problem; retain PyTorch execution.
+        _LOGGER.debug(
+            "Attention '%s' with a BF16 value cast to FP32 stays in PyTorch on TensorRT-RTX.",
+            node.name,
+        )
         return False
 
     if not trt_rtx_targets_turing(settings):
@@ -5346,7 +5408,7 @@ def _pass_through_source(arg: Argument) -> Argument:
 
 def _is_bf16(arg: Argument) -> bool:
     val = arg.meta.get("val") if isinstance(arg, Node) else None
-    return getattr(val, "dtype", None) == torch.bfloat16
+    return bool(getattr(val, "dtype", None) == torch.bfloat16)
 
 
 def _shares_bf16_query_with_another_attention(node: Node) -> bool:
@@ -5429,6 +5491,12 @@ def scaled_dot_product_attention_validator(
     node: Node, settings: Optional[CompilationSettings] = None
 ) -> bool:
     if not attention_capability_validator(node, settings):
+        return False
+
+    if ENABLED_FEATURES.tensorrt_rtx and _is_bf16(node.args[0]):
+        # RTX does not absorb the query's BF16 scale into fused attention as
+        # standard TensorRT does. Decompose with FP32 intermediates to avoid
+        # rounding the scaled query before the first matmul.
         return False
 
     # TensorRT 11.3 and 11.4 crash or fail while building two attention layers that read the same
@@ -5552,6 +5620,8 @@ def scaled_dot_product_flash_attention_validator(
 ) -> bool:
     if not attention_capability_validator(node, settings):
         return False
+    if ENABLED_FEATURES.tensorrt_rtx and _is_bf16(node.args[0]):
+        return False
 
     if args_bounds_check(node.args, 5, False):
         _LOGGER.debug("return_debug_mask is not yet supported.")
@@ -5648,6 +5718,8 @@ def scaled_dot_product_efficient_attention_validator(
     node: Node, settings: Optional[CompilationSettings] = None
 ) -> bool:
     if not attention_capability_validator(node, settings):
+        return False
+    if ENABLED_FEATURES.tensorrt_rtx and _is_bf16(node.args[0]):
         return False
 
     if args_bounds_check(node.args, 4, False):
