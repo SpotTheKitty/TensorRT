@@ -5328,6 +5328,15 @@ def attention_capability_validator(
             # The generic decomposition does not combine a bias with causality.
             return False
         if not sdpa:
+            query_val = node.args[0].meta["val"]
+            for operand in node.args[1:3]:
+                operand_val = operand.meta.get("val")
+                if operand_val is None or not statically_known_true(
+                    query_val.shape[-3] == operand_val.shape[-3]
+                ):
+                    # Flash and cuDNN accept GQA, but their decompositions do
+                    # not repeat the key and value heads for grouped queries.
+                    return False
             # The decompositions below provide only the attention output.
             if any(
                 user.target != operator.getitem or user.args[1] != 0
@@ -5338,7 +5347,6 @@ def attention_capability_validator(
             if flash and is_causal:
                 # Flash uses bottom-right causal alignment for unequal lengths;
                 # the generic SDPA decomposition uses top-left alignment.
-                query_val = node.args[0].meta.get("val")
                 key_val = node.args[1].meta.get("val")
                 if key_val is None or not statically_known_true(
                     query_val.shape[-2] == key_val.shape[-2]
@@ -5350,7 +5358,7 @@ def attention_capability_validator(
         ENABLED_FEATURES.tensorrt_rtx
         and getattr(getattr(value, "meta", {}).get("val"), "dtype", None)
         == torch.float32
-        and _is_bf16(_pass_through_source(value))
+        and _is_bf16_upcast(value)
     ):
         # RTX 1.7 folds the BF16 value's upcast into the final attention matmul,
         # rounding its FP32 probability operand even with TF32 disabled. The
@@ -5409,6 +5417,19 @@ def _pass_through_source(arg: Argument) -> Argument:
 def _is_bf16(arg: Argument) -> bool:
     val = arg.meta.get("val") if isinstance(arg, Node) else None
     return bool(getattr(val, "dtype", None) == torch.bfloat16)
+
+
+def _is_bf16_upcast(arg: Argument) -> bool:
+    # Stop at the first non-FP32 tensor so an earlier cast into BF16 does not
+    # hide the BF16-to-FP32 cast whose precision TensorRT can change.
+    while isinstance(arg, Node) and arg.target in _PASS_THROUGH_OPS:
+        arg = arg.args[0]
+        if _is_bf16(arg):
+            return True
+        val = arg.meta.get("val") if isinstance(arg, Node) else None
+        if getattr(val, "dtype", None) != torch.float32:
+            return False
+    return False
 
 
 def _shares_bf16_query_with_another_attention(node: Node) -> bool:

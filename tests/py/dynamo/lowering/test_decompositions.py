@@ -7,13 +7,14 @@ import unittest
 
 import tensorrt as trt
 import torch
-import torch_tensorrt
 from parameterized import parameterized
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_CUDNN_ATTENTION,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
 )
 from torch.testing._internal.common_utils import TestCase, run_tests
+
+import torch_tensorrt
 from torch_tensorrt.dynamo._settings import CompilationSettings
 from torch_tensorrt.dynamo.lowering import (
     filter_decomposition_table,
@@ -2257,17 +2258,24 @@ class TestLowering(TestCase):
             {node.args[1] for node in full_nodes},
             {0.0, float("-inf")},
         )
+        intermediate_dtype = (
+            torch.float32
+            if torch_tensorrt.ENABLED_FEATURES.tensorrt_rtx
+            else torch.bfloat16
+        )
         self.assertTrue(
-            all(node.meta["val"].dtype == torch.bfloat16 for node in full_nodes)
+            all(node.meta["val"].dtype == intermediate_dtype for node in full_nodes)
         )
 
-        where_nodes = [
+        mask_bias_nodes = [
             node
             for node in lowered.graph.nodes
-            if node.op == "call_function" and node.target == torch.ops.aten.where.self
+            if node.op == "call_function"
+            and node.target == torch.ops.aten.where.self
+            and node.args[0].target == torch.ops.aten.logical_not.default
         ]
-        self.assertEqual(len(where_nodes), 1)
-        self.assertEqual(where_nodes[0].meta["val"].dtype, torch.bfloat16)
+        self.assertEqual(len(mask_bias_nodes), 1)
+        self.assertEqual(mask_bias_nodes[0].meta["val"].dtype, intermediate_dtype)
         logical_not_nodes = [
             node
             for node in lowered.graph.nodes
@@ -2275,7 +2283,7 @@ class TestLowering(TestCase):
             and node.target == torch.ops.aten.logical_not.default
         ]
         self.assertEqual(len(logical_not_nodes), 1)
-        self.assertIs(where_nodes[0].args[0], logical_not_nodes[0])
+        self.assertIs(mask_bias_nodes[0].args[0], logical_not_nodes[0])
         torch.testing.assert_close(
             lowered.module()(*inputs),
             exported_program.module()(*inputs),
@@ -2338,11 +2346,16 @@ class TestLowering(TestCase):
             ),
             2,
         )
-        where_nodes = [
-            node for node in gm.graph.nodes if node.target == torch.ops.aten.where.self
+        mask_bias_nodes = [
+            node
+            for node in gm.graph.nodes
+            if node.target == torch.ops.aten.where.self
+            and node.args[0].target == torch.ops.aten.logical_not.default
         ]
-        self.assertEqual(len(where_nodes), 2)
-        self.assertIs(where_nodes[0].args[0].args[0], where_nodes[1].args[0].args[0])
+        self.assertEqual(len(mask_bias_nodes), 2)
+        self.assertIs(
+            mask_bias_nodes[0].args[0].args[0], mask_bias_nodes[1].args[0].args[0]
+        )
 
         specs = []
         for tensor, dimensions in zip(inputs, dynamic_shapes):

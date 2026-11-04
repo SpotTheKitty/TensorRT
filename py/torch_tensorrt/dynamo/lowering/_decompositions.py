@@ -621,14 +621,25 @@ def scaled_dot_product_attention_decomposition(
         # We only add attn_bias when we have to, otherwise this will have a negative impact on the performance even it's 0.
         attn_weight = attn_weight + attn_bias
 
-    # SDPA returns zero for completely masked rows, unlike ordinary softmax.
-    # Test the logits rather than the softmax result so genuine NaNs propagate.
-    fully_masked = (
-        torch.sum(attn_weight != float("-inf"), dim=-1, keepdim=True, dtype=torch.int32)
-        == 0
+    correct_fully_masked_rows = (
+        ENABLED_FEATURES.tensorrt_rtx
+        and output_dtype == torch.bfloat16
+        and attn_mask is not None
     )
+    if correct_fully_masked_rows:
+        # SDPA returns zero for completely masked rows, unlike ordinary softmax.
+        # Test the logits rather than the softmax result so genuine NaNs propagate.
+        # Restrict the correction to the RTX BF16 decomposition introduced here;
+        # other dtypes and backends retain their existing attention fusion.
+        fully_masked = (
+            torch.sum(
+                attn_weight != float("-inf"), dim=-1, keepdim=True, dtype=torch.int32
+            )
+            == 0
+        )
     attn_weight = torch.softmax(attn_weight, dim=-1)
-    attn_weight = torch.where(fully_masked, 0.0, attn_weight)
+    if correct_fully_masked_rows:
+        attn_weight = torch.where(fully_masked, 0.0, attn_weight)
     output = torch.matmul(attn_weight, value)
     return output.to(output_dtype) if promote_intermediates else output
 
